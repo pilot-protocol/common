@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pilot-protocol/common/ipcutil"
@@ -199,6 +200,7 @@ type ipcClient struct {
 	doneCh chan struct{}  // closed when readLoop exits
 
 	closeOnce sync.Once
+	sentClose atomic.Bool
 }
 
 func newIPCClient(socketPath string) (*ipcClient, error) {
@@ -226,6 +228,16 @@ func newIPCClient(socketPath string) (*ipcClient, error) {
 func (c *ipcClient) close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		// CmdClose is asynchronous. Signal EOF to stop the daemon's
+		// reader, but leave readLoop alive to drain any final CmdCloseOK
+		// frames until the daemon closes its writer. Bound the wait in
+		// case the daemon stalls servicing unrelated requests.
+		if u, ok := c.conn.(*net.UnixConn); ok && c.sentClose.Load() && u.CloseWrite() == nil {
+			select {
+			case <-c.doneCh:
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 		err = c.conn.Close()
 	})
 	return err
@@ -405,7 +417,11 @@ func (c *ipcClient) send(data []byte) error {
 	if len(data) < 1 {
 		return fmt.Errorf("ipc: empty message")
 	}
-	return c.writeFrame(data[0], data[1:])
+	err := c.writeFrame(data[0], data[1:])
+	if err == nil && data[0] == cmdClose {
+		c.sentClose.Store(true)
+	}
+	return err
 }
 
 // sendAndWait sends a request and waits for the reply.
